@@ -25,13 +25,17 @@ import (
 	"gopkg.in/yaml.v3"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/tools/clientcmd"
-	clusterv1beta1 "sigs.k8s.io/cluster-api/api/v1beta1"
 	utilkubeconfig "sigs.k8s.io/cluster-api/util/kubeconfig"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+var capiClusterGroupKind = schema.GroupKind{Group: "cluster.x-k8s.io", Kind: "Cluster"}
 
 func NewCapiStore(store types.KubeconfigStore, stateDir string) (*CapiStore, error) {
 	storeConfig := &types.StoreConfigCapi{}
@@ -93,7 +97,6 @@ func (s *CapiStore) VerifyKubeconfigPaths() error {
 func (s *CapiStore) getCapiClient() (client.Client, error) {
 	scheme := runtime.NewScheme()
 	utilruntime.Must(corev1.AddToScheme(scheme))
-	utilruntime.Must(clusterv1beta1.AddToScheme(scheme))
 
 	loadingRules := clientcmd.NewDefaultClientConfigLoadingRules()
 	if s.Config.KubeconfigPath != "" {
@@ -118,6 +121,38 @@ func (s *CapiStore) getCapiClient() (client.Client, error) {
 	return k8sClient, nil
 }
 
+// latestClusterGVK returns the most recent version of the Cluster resource served by the management cluster
+func latestClusterGVK(mapper meta.RESTMapper) (schema.GroupVersionKind, error) {
+	mappings, err := mapper.RESTMappings(capiClusterGroupKind)
+	if err != nil {
+		return schema.GroupVersionKind{}, err
+	}
+
+	var latest schema.GroupVersionKind
+	for _, mapping := range mappings {
+		gvk := mapping.GroupVersionKind
+		if latest.Empty() || version.CompareKubeAwareVersionStrings(gvk.Version, latest.Version) > 0 {
+			latest = gvk
+		}
+	}
+	return latest, nil
+}
+
+// listClusters lists the metadata of all Cluster resources
+func (s *CapiStore) listClusters(ctx context.Context) (*metav1.PartialObjectMetadataList, error) {
+	gvk, err := latestClusterGVK(s.Client.RESTMapper())
+	if err != nil {
+		return nil, err
+	}
+
+	clusters := &metav1.PartialObjectMetadataList{}
+	clusters.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))
+	if err := s.Client.List(ctx, clusters); err != nil {
+		return nil, err
+	}
+	return clusters, nil
+}
+
 // StartSearch starts the search over the configured search paths
 func (s *CapiStore) StartSearch(channel chan storetypes.SearchResult) {
 	s.Logger.Debug("CAPI: start search")
@@ -135,8 +170,7 @@ func (s *CapiStore) StartSearch(channel chan storetypes.SearchResult) {
 	}
 
 	// list clusters
-	clusters := &clusterv1beta1.ClusterList{}
-	err := s.Client.List(ctx, clusters)
+	clusters, err := s.listClusters(ctx)
 	if err != nil {
 		// if kubeconfigPath for mgmt cluster is defined error out and return if the Cluster CRD is not installed
 		// otherwise silently fail as our current context might not have CAPI installed
@@ -147,7 +181,7 @@ func (s *CapiStore) StartSearch(channel chan storetypes.SearchResult) {
 			}
 			return
 		}
-		s.Logger.Debug("CAPI: cannot listing v1beta1.Cluster resources, not currently connected to a cluster with CAPI installed")
+		s.Logger.Debug("CAPI: cannot list Cluster resources, not currently connected to a cluster with CAPI installed")
 		channel <- storetypes.SearchResult{
 			KubeconfigPath: "",
 		}
